@@ -2,6 +2,16 @@
 
 Satu GitHub Project (Projects v2) melacak pekerjaan di keempat repo (`rombay`, `rombay-core`, `rombay-gateway`, `rombay-ledger`). Project berada di tingkat akun, bukan di dalam satu repo, sehingga issue dari repo mana pun bisa muncul di papan yang sama.
 
+## Architecture documentation
+
+Rombay runs as a local portfolio environment on a single-node Minikube cluster. The current architecture is documented in English:
+
+- [System Architecture](docs/architecture.md)
+- [Local Kubernetes Architecture](docs/kubernetes-architecture.md)
+- [CI and GitOps Pipeline Architecture](docs/pipeline-architecture.md)
+
+The local environment uses Ansible for workstation and Minikube setup, while Helm and Argo CD reconcile the desired state from `rombay-kubernetes`. Terraform and cloud infrastructure are outside the current Rombay deployment scope.
+
 ## 1. Membuat project
 
 1. Buka profil GitHub Anda, tab **Projects**, lalu **New project**.
@@ -107,7 +117,7 @@ Isi kolom **About** di halaman utama masing-masing repo agar mudah ditemukan:
 
 | Repo | Deskripsi (About) | Topics |
 |---|---|---|
-| `rombay` | Hub project Rombay: docker-compose, kontrak API/event, dan dokumentasi core payment platform | `payments`, `fintech`, `microservices`, `docker-compose`, `event-driven` |
+| `rombay` | Hub project Rombay: architecture, API/event contracts, and local Kubernetes portfolio documentation | `payments`, `fintech`, `microservices`, `kubernetes`, `gitops`, `event-driven` |
 | `rombay-gateway` | API gateway Rombay (Go): JWT, rate limit, idempotency, webhook dispatcher | `golang`, `api-gateway`, `webhook`, `redis`, `fintech` |
 | `rombay-core` | Core transaksi Rombay (Spring Boot): akun, pembayaran, outbox event | `spring-boot`, `java`, `payments`, `kafka`, `postgresql` |
 | `rombay-ledger` | Ledger double-entry dan rekonsiliasi Rombay (Rust) | `rust`, `ledger`, `double-entry`, `reconciliation`, `fintech` |

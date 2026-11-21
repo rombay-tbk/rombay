@@ -1,272 +1,160 @@
-# Arsitektur Rombay
+# Rombay System Architecture
 
-Dokumen ini berisi diagram arsitektur, relasi tabel, dan alur proses Rombay. Semua diagram memakai Mermaid sehingga dirender langsung oleh GitHub dan ikut versi kode.
+This document describes the Rombay payment platform and the repository boundaries used by the local portfolio environment. The runnable environment is a single-node Minikube cluster on a developer workstation. It is a demonstration environment, not a highly available production system.
 
-Daftar isi:
+Detailed documents:
 
-1. [Arsitektur runtime](#1-arsitektur-runtime)
-2. [Dari repo ke container](#2-dari-repo-ke-container)
-3. [Relasi tabel rombay-core](#3-relasi-tabel-rombay-core)
-4. [Relasi tabel rombay-ledger (usulan)](#4-relasi-tabel-rombay-ledger-usulan)
-5. [Alur pembayaran sukses](#5-alur-pembayaran-sukses)
-6. [Jalur keputusan request pembayaran](#6-jalur-keputusan-request-pembayaran)
-7. [Siklus status pembayaran](#7-siklus-status-pembayaran)
-8. [Kubernetes Deployment](#8-kubernetes-deployment)
-9. [Kubernetes Pipeline](#9-kubernetes-pipeline)
+- [Local Kubernetes Architecture](kubernetes-architecture.md)
+- [CI and GitOps Pipeline Architecture](pipeline-architecture.md)
 
----
+## 1. Scope
 
-## 1. Arsitektur runtime
+The portfolio demonstrates:
 
-Hanya `rombay-gateway` yang terbuka ke luar. Service lain hanya dapat dijangkau lewat network internal `rombay-net`. Garis putus-putus adalah webhook ke merchant.
+- A payment API split into Gateway, Core, and Ledger services.
+- Asynchronous processing through Kafka.
+- Service-owned PostgreSQL schemas and migrations.
+- Redis-backed rate limiting and short-lived coordination data.
+- Container delivery through GitHub Actions, GHCR, Helm, and Argo CD.
+- A reproducible local Kubernetes environment prepared with Ansible and Minikube.
+
+The environment intentionally does not claim multi-node availability, production disaster recovery, or cloud infrastructure automation.
+
+## 2. Runtime architecture
+
+Only `rombay-gateway` is exposed to the demo client. Core, Ledger, PostgreSQL, Kafka, and Redis remain internal to the cluster.
 
 ```mermaid
 flowchart LR
-  M["Merchant<br/>app + server"]
+  client["Demo client"]
 
-  subgraph NET["Docker network: rombay-net"]
-    G["rombay-gateway<br/>Go :8080"]
-    R[("redis<br/>rate limit + cache")]
-    C["rombay-core<br/>Spring Boot :8081"]
-    CDB[("core-db<br/>PostgreSQL")]
-    K{{"kafka<br/>payment.created / settled / failed"}}
-    L["rombay-ledger<br/>Rust :8082"]
-    LDB[("ledger-db<br/>PostgreSQL")]
+  subgraph cluster["Local Minikube cluster"]
+    ingress["Ingress or port-forward"]
+
+    subgraph apps["Namespace: rombay"]
+      gateway["rombay-gateway<br/>Go"]
+      core["rombay-core<br/>Spring Boot"]
+      ledger["rombay-ledger<br/>Rust"]
+    end
+
+    subgraph data["Namespace: rombay-data"]
+      redis[("Redis")]
+      coredb[("Core PostgreSQL")]
+      ledgerdb[("Ledger PostgreSQL")]
+      kafka[("Kafka")]
+    end
+
+    subgraph platform["Platform namespaces"]
+      argocd["Argo CD"]
+      metrics["Prometheus and Grafana"]
+    end
   end
 
-  M -->|POST /payments| G
-  G -.->|webhook| M
-  G --> R
-  G --> C
-  C --> CDB
-  C -->|payment.created| K
-  K -->|payment.created| L
-  L --> LDB
-  L -->|settled / failed| K
-  K -->|settled / failed| C
-  K -->|status event| G
+  client --> ingress --> gateway
+  gateway --> redis
+  gateway --> core
+  core --> coredb
+  core -->|payment.created| kafka
+  kafka -->|payment.created| ledger
+  ledger --> ledgerdb
+  ledger -->|payment.settled or payment.failed| kafka
+  kafka -->|status events| core
+  kafka -->|status events| gateway
+  argocd -.-> apps
+  gateway -.-> metrics
+  core -.-> metrics
+  ledger -.-> metrics
 ```
 
-Core juga membaca event hasil dari ledger untuk menyelesaikan status dan saldo, sedangkan gateway membacanya untuk mengirim webhook.
+## 3. Service responsibilities
 
----
+| Component | Responsibility | Persistent state |
+|---|---|---|
+| `rombay-gateway` | Authentication, rate limiting, idempotency checks, request routing, and webhooks | No application database; Redis is used only for short-lived coordination |
+| `rombay-core` | Payment lifecycle, balance holds, transaction state, and event outbox | Dedicated Core PostgreSQL database |
+| `rombay-ledger` | Double-entry journal, settlement result, and reconciliation records | Dedicated Ledger PostgreSQL database |
+| Kafka | Payment events between services | Single-broker local data volume |
+| Redis | Rate limits, cache, and temporary idempotency assistance | Standalone local data volume when persistence is enabled |
 
-## 2. Dari repo ke container
+PostgreSQL deployment resources belong to `rombay-kubernetes`. Database schemas and migrations belong to the application that owns the data:
 
-Setiap repo service punya CI sendiri yang menghasilkan image di GHCR. Repo hub `rombay` hanya berisi orkestrasi. Pada mode dev, compose membangun langsung dari folder repo di sebelahnya.
+```text
+rombay-core/migrations/      -> Core database schema
+rombay-ledger/migrations/    -> Ledger database schema
+rombay-kubernetes/           -> PostgreSQL runtime resources
+```
+
+Services must not read or write another service's database directly.
+
+## 4. Repository boundaries
 
 ```mermaid
-flowchart LR
-  core["rombay-core<br/>Spring Boot"] --> CI["GitHub Actions<br/>test, build, push"]
-  gw["rombay-gateway<br/>Go"] --> CI
-  led["rombay-ledger<br/>Rust"] --> CI
-  CI --> GHCR["GHCR<br/>image per service"]
-  hub["rombay<br/>compose + dokumen"] -->|docker-compose.yml| DC["docker compose<br/>di mesin Anda"]
-  GHCR -->|pull image| DC
-  core -.->|build lokal, mode dev| DC
-  gw -.->|build lokal, mode dev| DC
-  led -.->|build lokal, mode dev| DC
+flowchart TB
+  hub["rombay<br/>Project documentation"]
+  ansible["rombay-ansible<br/>Local workstation and Minikube setup"]
+  kubernetes["rombay-kubernetes<br/>Helm and GitOps desired state"]
+  gatewayrepo["rombay-gateway<br/>Source and tests"]
+  corerepo["rombay-core<br/>Source, tests, and Core migrations"]
+  ledgerrepo["rombay-ledger<br/>Source, tests, and Ledger migrations"]
+  ghcr["GHCR<br/>Immutable service images"]
+  cluster["Local Minikube cluster"]
+
+  hub -.-> ansible
+  hub -.-> kubernetes
+  hub -.-> gatewayrepo
+  hub -.-> corerepo
+  hub -.-> ledgerrepo
+  gatewayrepo --> ghcr
+  corerepo --> ghcr
+  ledgerrepo --> ghcr
+  ansible --> cluster
+  kubernetes --> cluster
+  ghcr --> cluster
 ```
 
----
+| Repository | Owns | Does not own |
+|---|---|---|
+| `rombay` | Project overview, business architecture, Kubernetes architecture, and pipeline documentation | Runtime manifests or application source |
+| `rombay-ansible` | Local prerequisites, Minikube lifecycle, and cluster bootstrap commands | Application and platform desired state |
+| `rombay-kubernetes` | Argo CD bootstrap, Helm charts, local values, platform resources, and application deployment configuration | Application builds or database schema source files |
+| Application repositories | Source code, tests, Dockerfile, service-owned migrations, and CI workflow | Cluster credentials and platform manifests |
 
-## 3. Relasi tabel rombay-core
+`rombay-terraform` is not part of the Rombay local deployment architecture.
 
-Skema lengkap ada di `rombay-core/src/main/resources/db/migration/V1__init.sql`. Garis putus-putus adalah hubungan logis tanpa foreign key.
+## 5. Payment flow
 
-```mermaid
-erDiagram
-  ACCOUNTS ||--o| MERCHANTS : "akun merchant"
-  MERCHANTS ||--o{ PAYMENTS : membuat
-  ACCOUNTS ||--o{ PAYMENTS : pengirim
-  ACCOUNTS ||--o{ PAYMENTS : penerima
-  PAYMENTS ||--o{ PAYMENT_STATUS_HISTORY : riwayat
-  PAYMENTS ||..o{ OUTBOX_EVENTS : "aggregate_id"
-
-  ACCOUNTS {
-    uuid id PK
-    string account_number UK
-    string type
-    bigint balance
-    bigint held_amount
-    bigint version
-  }
-  MERCHANTS {
-    uuid id PK
-    uuid account_id FK
-    string api_key_hash UK
-    string webhook_url
-    string status
-  }
-  PAYMENTS {
-    uuid id PK
-    string public_id UK
-    uuid merchant_id FK
-    uuid from_account_id FK
-    uuid to_account_id FK
-    bigint amount
-    bigint fee_amount
-    string status
-    string idempotency_key
-    string request_hash
-    bigint version
-  }
-  PAYMENT_STATUS_HISTORY {
-    bigint id PK
-    uuid payment_id FK
-    string from_status
-    string to_status
-    string reason
-    timestamp created_at
-  }
-  OUTBOX_EVENTS {
-    uuid id PK
-    string aggregate_type
-    uuid aggregate_id
-    string event_type
-    jsonb payload
-    timestamp published_at
-  }
-  PROCESSED_EVENTS {
-    uuid event_id PK
-    string event_type
-    timestamp processed_at
-  }
-```
-
-| Tabel | Kegunaan |
-|---|---|
-| `accounts` | Saldo operasional (`balance`) dan dana tertahan (`held_amount`) |
-| `merchants` | Identitas pemanggil API dan konfigurasi webhook |
-| `payments` | Inti transaksi. Menunjuk ke satu merchant dan dua akun (pengirim dan penerima) |
-| `payment_status_history` | Jejak audit setiap perubahan status |
-| `outbox_events` | Antrean event ke Kafka. Terhubung ke pembayaran lewat `aggregate_id` tanpa foreign key |
-| `processed_events` | Penanda event masuk yang sudah diproses |
-
----
-
-## 4. Relasi tabel rombay-ledger (usulan)
-
-Skema ledger belum difinalkan. Diagram ini adalah usulan awal untuk Fase 3.
-
-```mermaid
-erDiagram
-  LEDGER_ACCOUNTS ||--o{ JOURNAL_LINES : "dicatat pada"
-  JOURNAL_ENTRIES ||--|{ JOURNAL_LINES : "terdiri dari"
-  RECON_RUNS ||--o{ RECON_ITEMS : berisi
-  JOURNAL_ENTRIES |o--o{ RECON_ITEMS : dicocokkan
-
-  LEDGER_ACCOUNTS {
-    uuid id PK
-    string account_number UK
-    string type
-    string currency
-  }
-  JOURNAL_ENTRIES {
-    uuid id PK
-    uuid payment_id UK
-    uuid source_event_id UK
-    timestamp posted_at
-  }
-  JOURNAL_LINES {
-    bigint id PK
-    uuid entry_id FK
-    uuid account_id FK
-    string direction
-    bigint amount
-  }
-  RECON_RUNS {
-    uuid id PK
-    date business_date
-    string bank_file
-    string status
-  }
-  RECON_ITEMS {
-    uuid id PK
-    uuid run_id FK
-    uuid entry_id FK
-    string bank_reference
-    string result
-    bigint ledger_amount
-    bigint bank_amount
-  }
-  PROCESSED_EVENTS {
-    uuid event_id PK
-    string event_type
-    timestamp processed_at
-  }
-  OUTBOX_EVENTS {
-    uuid id PK
-    string event_type
-    jsonb payload
-    timestamp published_at
-  }
-```
-
-Ide utama:
-
-- Satu pembayaran menghasilkan satu `journal_entries` (`payment_id` unik) dengan minimal dua `journal_lines`. Kolom `direction` bernilai `DEBIT` atau `CREDIT`, dan total debit harus sama dengan total kredit sebelum ditulis.
-- `source_event_id` yang unik mencegah event Kafka yang sama dicatat dua kali.
-- Rekonsiliasi dipisah menjadi `recon_runs` (satu eksekusi per hari) dan `recon_items` (hasil per transaksi: cocok, hilang di bank, hilang di ledger, atau nominal berbeda).
-
----
-
-## 5. Alur pembayaran sukses
-
-Merchant menerima `202 PENDING` jauh sebelum ledger selesai. Hasil akhir datang lewat webhook, atau lewat `GET /payments/{id}` jika merchant ingin mengecek sendiri.
+The merchant receives a pending response before the asynchronous Ledger operation completes.
 
 ```mermaid
 sequenceDiagram
-  participant M as Merchant
-  participant G as Gateway
-  participant C as Core
-  participant K as Kafka
-  participant L as Ledger
+  participant Client as Demo client
+  participant Gateway
+  participant Core
+  participant Kafka
+  participant Ledger
 
-  M->>G: POST /payments
-  Note over G: cek JWT, rate limit, idempotency
-  G->>C: buat pembayaran
-  Note over C: tahan dana, simpan PENDING + outbox
-  C-->>G: PENDING
-  G-->>M: 202 PENDING
-  C->>K: payment.created
-  K->>L: payment.created
-  Note over L: catat jurnal, debit = kredit
-  L->>K: payment.settled
-  K->>C: payment.settled
-  Note over C: saldo diselesaikan, status SUCCESS
-  K->>G: payment.settled
-  G-->>M: webhook sukses
+  Client->>Gateway: POST /payments
+  Gateway->>Gateway: Authenticate, rate-limit, and check idempotency
+  Gateway->>Core: Create payment
+  Core->>Core: Hold funds and write outbox event
+  Core-->>Gateway: PENDING
+  Gateway-->>Client: 202 PENDING
+  Core->>Kafka: payment.created
+  Kafka->>Ledger: payment.created
+  Ledger->>Ledger: Write balanced journal entry
+  Ledger->>Kafka: payment.settled or payment.failed
+  Kafka->>Core: Update payment status
+  Kafka->>Gateway: Prepare final webhook
+  Gateway-->>Client: Final status webhook
 ```
 
----
+Every Kafka consumer must be idempotent because the local architecture still assumes at-least-once delivery.
 
-## 6. Jalur keputusan request pembayaran
-
-Pemeriksaan diurutkan dari yang paling murah ke yang paling mahal, sehingga request yang salah ditolak sedini mungkin tanpa membebani core.
-
-```mermaid
-flowchart TD
-  A["POST /payments"] --> B{"Token valid?<br/>gateway"}
-  B -- tidak --> B1["401 ditolak"]
-  B -- ya --> C{"Dalam batas rate limit?<br/>gateway"}
-  C -- tidak --> C1["429 terlalu banyak"]
-  C -- ya --> D{"Idempotency key baru?<br/>gateway Redis + core"}
-  D -- tidak --> D1["Hasil lama (isi sama)<br/>atau 422 (isi beda)"]
-  D -- ya --> E{"Saldo tersedia cukup?<br/>core"}
-  E -- tidak --> E1["FAILED<br/>INSUFFICIENT_FUNDS"]
-  E -- ya --> F["Simpan PENDING<br/>tahan dana + tulis outbox"]
-```
-
----
-
-## 7. Siklus status pembayaran
-
-PENDING dapat berakhir di tiga status, dan ketiganya final.
+## 6. Payment states
 
 ```mermaid
 stateDiagram-v2
-  [*] --> PENDING: dana ditahan
+  [*] --> PENDING: funds held
   PENDING --> SUCCESS: payment.settled
   PENDING --> FAILED: payment.failed
   PENDING --> EXPIRED: timeout
@@ -275,28 +163,27 @@ stateDiagram-v2
   EXPIRED --> [*]
 ```
 
-Efek tiap transisi pada kolom `accounts`:
+`SUCCESS`, `FAILED`, and `EXPIRED` are terminal states. The Core service remains the source of truth for the payment status; Redis and Kafka are not sources of truth.
 
-| Transisi | Akun pembeli | Akun merchant dan fee | Event |
-|---|---|---|---|
-| Dibuat (PENDING) | `held_amount` naik | tidak berubah | `payment.created` |
-| SUCCESS | `balance` dan `held_amount` turun sebesar `amount` | `balance` naik (merchant: `amount - fee`, akun fee: `fee`) | `payment.settled` |
-| FAILED | `held_amount` turun (dana dilepas) | tidak berubah | `payment.failed` |
-| EXPIRED | `held_amount` turun (dana dilepas) | tidak berubah | `payment.expired` (belum ada di kontrak) |
+## 7. Security boundaries
 
-### Hal yang masih terbuka
+- Only Gateway is reachable by the demo client.
+- Core, Ledger, PostgreSQL, Kafka, and Redis use cluster-internal services.
+- Database credentials are different for Core and Ledger.
+- Runtime database identities should not receive schema migration privileges.
+- Secrets are created locally and are never committed to Git.
+- Application repositories and GitHub Actions do not receive a local kubeconfig.
+- Logs must not include JWTs, API keys, passwords, or complete sensitive payloads.
 
-- Job yang menandai PENDING lama menjadi EXPIRED belum didesain. Indeks `idx_payments_pending` di migrasi sudah disiapkan untuk itu.
-- Event `payment.expired` perlu ditambahkan ke kontrak di `docs/events/`. Ledger tidak perlu mencatat apa pun untuk status ini karena dana tidak pernah berpindah.
+## 8. Local environment limitations
 
----
+The local environment uses one Kubernetes node and reduced replica counts. Therefore:
 
-## 8. Kubernetes Deployment
+- Node failure stops the complete environment.
+- Persistent volumes are local to Minikube.
+- PostgreSQL, Kafka, and Redis do not provide high availability.
+- A `PodDisruptionBudget` cannot provide availability when only one replica and one node exist.
+- Horizontal scaling is optional and does not add node-level resilience.
+- Deleting the Minikube profile may delete all local data.
 
-The production Kubernetes design—including cluster topology, networking, stateful platforms, availability, security, observability, and deployment flow—is documented in [Kubernetes Architecture](kubernetes-architecture.md).
-
----
-
-## 9. Kubernetes Pipeline
-
-The direct-to-production CI/CD design for a three-VM, self-managed Kubernetes cluster—including GitHub Actions, GHCR, Helm, Argo CD, migrations, rollout, and rollback—is documented in [Pipeline Architecture](pipeline-architecture.md).
+These limitations are accepted because the environment is designed for repeatable portfolio demonstrations. A production reference architecture would require separate sizing, availability, security, backup, and disaster-recovery decisions.
